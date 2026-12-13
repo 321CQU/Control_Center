@@ -74,4 +74,24 @@ jobs:
            print('FUNHASH',group,len(items),digest(repr(sorted(items)).encode()))
            if group=='app':
             for n,l,h in items:print('APPHASH',n[:20],l,h)
+          def section(name):
+           return next(s for s in sections if names[s[0]:].split(b'\0')[0]==name)
+          info=section(b'.debug_info')
+          debug=content(info)
+          strings=content(section(b'.debug_str'))
+          normalized=bytearray(data)
+          pos=0
+          locations=[]
+          while pos<len(debug):
+           length=struct.unpack_from('<I',debug,pos)[0]+4
+           if length==42:
+            ref=struct.unpack_from('<I',debug,pos+38)[0]
+            path=strings[ref:ref+512].split(b'\0',1)[0] if ref<len(strings) else b''
+            if path.endswith(b'.pcm') and b'/ModuleCache/' in path:
+             start=info[4]+pos+30
+             locations.append(start)
+             normalized[start:start+8]=bytes(8)
+           pos+=length
+          print('NORMHASH',len(locations),digest(normalized))
+          print('RESTHASH',digest(data[:info[4]]+data[info[4]+info[5]:]))
           ELF
