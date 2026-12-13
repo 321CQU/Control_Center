@@ -1,0 +1,77 @@
+name: Inspect Swift build reproducibility
+"on":
+  push:
+    branches: ["ci/elf-check-1213"]
+    paths: [".github/workflows/baseline.yml"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 'dec3eaf73561c6f83c592d9041ce563f43cd8f5a'
+          persist-credentials: false
+      - name: Build and compare locally on runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "dec3eaf73561c6f83c592d9041ce563f43cd8f5a"
+          mkdir "$RUNNER_TEMP/context"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/context"
+          cd "$RUNNER_TEMP/context"
+          cat > "$RUNNER_TEMP/control.Dockerfile" <<'PINNED'
+          FROM swift:5.9.2 as builder
+          WORKDIR /src
+          COPY . .
+          RUN --mount=type=cache,target=/src/.build \
+              swift build -c release && cp -aL .build/release/ /src/release/
+
+          FROM swift:5.9.2-slim
+          ENV TZ=Asia/Shanghai
+          WORKDIR /root
+          COPY --from=builder /src/release .
+          EXPOSE 8000
+          CMD ["./ControlCenter", "-p", "53214", "--db-config", "/etc/ControlCenter/database.config", "--important-info-service-config", "/etc/ControlCenter/important_info_service.config"]
+          PINNED
+          docker buildx build --platform linux/amd64 --load -f "$RUNNER_TEMP/control.Dockerfile" -t "baseline:dec3eaf73561c6f83c592d9041ce563f43cd8f5a" .
+          docker run --rm --network none --entrypoint sha256sum baseline:dec3eaf73561c6f83c592d9041ce563f43cd8f5a /root/ControlCenter | tee "$RUNNER_TEMP/hash"
+          cid=$(docker create baseline:dec3eaf73561c6f83c592d9041ce563f43cd8f5a)
+          docker cp "$cid:/root/ControlCenter" "$RUNNER_TEMP/build.elf"
+          docker rm "$cid"
+          python3 - "$RUNNER_TEMP/build.elf" <<'ELF'
+          import sys,struct,hashlib
+          data=open(sys.argv[1],'rb').read()
+          assert data[:6]==b'\x7fELF\x02\x01'
+          def digest(b):return hashlib.sha256(b).hexdigest()
+          off,=struct.unpack_from('<Q',data,40)
+          size,count,idx=struct.unpack_from('<HHH',data,58)
+          sections=[struct.unpack_from('<IIQQQQIIQQ',data,off+i*size) for i in range(count)]
+          def content(s):return data[s[4]:s[4]+s[5]] if s[1]!=8 else b''
+          names=content(sections[idx])
+          print('FILEHASH',len(data),digest(data))
+          for s in sections[1:]:
+           name=names[s[0]:].split(b'\0')[0].decode()
+           buf=content(s)
+           print('SECHASH',name,s[2],s[3],s[5],digest(buf))
+           step=1024 if s[2]&2 else 32768
+           for start in range(0,len(buf),step*128):
+            print('BLOCKHASH',name,start,step,''.join(digest(buf[i:i+step])[:24] for i in range(start,min(start+step*128,len(buf)),step)))
+          from collections import defaultdict
+          groups=defaultdict(list)
+          for s in sections:
+           if s[1]!=2:continue
+           strings=content(sections[s[6]])
+           for pos,info,other,idx,addr,length in struct.iter_unpack('<IBBHQQ',content(s)):
+            if info&15!=2 or not 0<idx<len(sections) or not length:continue
+            name=strings[pos:strings.index(b'\0',pos)]
+            start=sections[idx][4]+addr-sections[idx][3]
+            group='app' if b'ControlCenter' in name else 'other'
+            groups[group].append((digest(name),length,digest(data[start:start+length])))
+          for group,items in groups.items():
+           print('FUNHASH',group,len(items),digest(repr(sorted(items)).encode()))
+           if group=='app':
+            for n,l,h in items:print('APPHASH',n[:20],l,h)
+          ELF
