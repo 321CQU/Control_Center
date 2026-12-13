@@ -1,0 +1,41 @@
+name: Verify production baseline
+"on":
+  push:
+    branches: ["ci/build-baseline-1213"]
+    paths: [".github/workflows/baseline.yml"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 'dec3eaf73561c6f83c592d9041ce563f43cd8f5a'
+          persist-credentials: false
+      - name: Build and compare locally on runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "dec3eaf73561c6f83c592d9041ce563f43cd8f5a"
+          mkdir "$RUNNER_TEMP/context"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/context"
+          cd "$RUNNER_TEMP/context"
+          cat > "$RUNNER_TEMP/control.Dockerfile" <<'PINNED'
+          FROM swift:5.9.2 as builder
+          WORKDIR /src
+          COPY . .
+          RUN --mount=type=cache,target=/src/.build \
+              swift build -c release && cp -aL .build/release/ /src/release/
+
+          FROM swift:5.9.2-slim
+          ENV TZ=Asia/Shanghai
+          WORKDIR /root
+          COPY --from=builder /src/release .
+          EXPOSE 8000
+          CMD ["./ControlCenter", "-p", "53214", "--db-config", "/etc/ControlCenter/database.config", "--important-info-service-config", "/etc/ControlCenter/important_info_service.config"]
+          PINNED
+          docker buildx build --platform linux/amd64 --load -f "$RUNNER_TEMP/control.Dockerfile" -t "baseline:dec3eaf73561c6f83c592d9041ce563f43cd8f5a" .
+          docker run --rm --network none --entrypoint sha256sum baseline:dec3eaf73561c6f83c592d9041ce563f43cd8f5a /root/ControlCenter | tee "$RUNNER_TEMP/hash"
+          grep -q "^effc6332377cfd3af2b75da1e0d1b8220087861e8d9027b1dbdde9e38fbefe35 " "$RUNNER_TEMP/hash"
